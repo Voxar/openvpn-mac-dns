@@ -1,7 +1,7 @@
 # openvpn-mac-dns
 Manage DNS settings pushed from OpenVPN
 
-This script is the Mac equivalent of Debian's /etc/openvpn/update-resolv-conf .
+This script is the Mac equivalent of Debian's /etc/openvpn/update-resolv-conf.
 It is based on the same code, but uses `networksetup` instead of `resolvconf` to perform the work.
 The name is therefore slightly misleading (it does not touch /etc/resolv.conf),
 but using the same name lets us write OS-agnostic "up" and "down" directives in the client configuration.
@@ -16,7 +16,7 @@ push "dhcp-option DOMAIN my.domain"
 ```
 
 If the above does not work, you must also copy update-resolv-conf to /etc/openvpn/update-resolv-conf on the client Mac.
-If /etc/openvpn does not exist on the client, create it first using `sudo mkdir -p /etc/openvpn` .
+If /etc/openvpn does not exist on the client, create it first using `sudo mkdir -p /etc/openvpn`.
 Make sure that /etc/openvpn/update-resolv-conf is executable.
 
 You should then add "up" and "down" directives in each openvpn client configuration file as follows:

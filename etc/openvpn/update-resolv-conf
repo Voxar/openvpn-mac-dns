@@ -4,75 +4,132 @@
 # https://blog.netnerds.net/2011/10/openvpn-update-client-dns-on-mac-os-x-using-from-the-command-line/
 # Openvpn envar parsing taken from the script in debian's openvpn package.
 # Smushed together and improved by @andrewgdotcom.
+# March 2026: Script replaced with a version that modifies existing configuration, and only for adapters using $route_net_gateway.
 
-# Parses DHCP options from openvpn to update resolv.conf
-# To use set as 'up' and 'down' script in your openvpn *.conf:
-# up /etc/openvpn/update-resolv-conf
-# down /etc/openvpn/update-resolv-conf
+# Parses DHCP options from openvpn
+# To use set as 'up' and 'down' script in your openvpn *.ovpn:
+# up /etc/openvpn/update-dns-config
+# down /etc/openvpn/update-dns-config
 
-echo "*** starting update-resolv-config script ***"
 
-[ "$script_type" ] || exit 0
-[ "$dev" ] || exit 0
+set -e
+STATE_DIR="/etc/openvpn/state/${dev}"
 
-PATH=$PATH:/usr/sbin/
-NMSRVRS=()
-SRCHS=()
-
-# Get adapter list
-IFS=$'\n' read -d '' -ra adapters < <(networksetup -listallnetworkservices |grep -v denotes) || true
-
-split_into_parts()
-{
-        part1="$1"
-        part2="$2"
-        part3="$3"
+log() {
+	echo "$script_type> $1" > /dev/stderr
 }
 
-update_all_dns()
-{
-        for adapter in "${adapters[@]}"
-        do
-        echo updating dns for $adapter
-        # set dns server to the vpn dns server
-        if [[ "${SRCHS[@]}" ]]; then
-			networksetup -setsearchdomains "$adapter" "${SRCHS[@]}"
+get_adapters_for_gateway() {
+    local gateway="$1"
+    local result=""
+    while read -r adapter; do
+        local adapter_gateway
+        adapter_gateway=$(/usr/sbin/networksetup -getinfo "$adapter" | grep "^Router:" | awk '{print $2}')
+        if [[ "$adapter_gateway" == "$gateway" ]]; then
+            result="$result $adapter"
         fi
-        if [[ "${NMSRVRS[@]}" ]]; then
-			networksetup -setdnsservers "$adapter" "${NMSRVRS[@]}"
-		fi
-        done
+    done < <(/usr/sbin/networksetup -listallnetworkservices | grep -v denotes)
+	log "Net gateway: $gateway"
+	log "Adapters: ${result# }"
+    echo "${result# }"
 }
 
-clear_all_dns()
-{
-        for adapter in "${adapters[@]}"
-        do
-        echo updating dns for $adapter
-        networksetup -setdnsservers "$adapter" empty
-        networksetup -setsearchdomains "$adapter" empty
-        done
+get_vpn_options() {
+    local dns_servers=""
+    local domains=""
+
+    while IFS= read -r opt; do
+        local type value
+        type=$(echo "$opt" | awk '{print $2}')
+        value=$(echo "$opt" | awk '{print $3}')
+        case "$type" in
+            DNS)    dns_servers="$dns_servers $value" ;;
+            DOMAIN) domains="$domains $value" ;;
+        esac
+    done < <(env | grep '^foreign_option_' | sort | sed 's/^[^=]*=//')
+
+	log "New DNS Servers: ${dns_servers//$'\n'/}"
+	log "New Search Domains: ${domains//$'\n'/}"
+    echo "${dns_servers# }" > "$STATE_DIR/added.dns"
+    echo "${domains# }"     > "$STATE_DIR/added.domains"
 }
+
+apply_dns_to_adapters() {
+    local adapters="$1"
+    local dns_servers domains
+    dns_servers=$(cat "$STATE_DIR/added.dns")
+    domains=$(cat "$STATE_DIR/added.domains")
+
+    for adapter in $adapters; do
+        if [[ -n "$dns_servers" ]]; then
+            local current
+            current=$(/usr/sbin/networksetup -getdnsservers "$adapter")
+            echo "$current" | grep -q "There aren't" && current=""
+			log "$adapter: adding '$dns_servers' to '${current//$'\n'/ }'"
+            /usr/sbin/networksetup -setdnsservers "$adapter" $dns_servers $current
+        fi
+
+        if [[ -n "$domains" ]]; then
+            local current
+            current=$(/usr/sbin/networksetup -getsearchdomains "$adapter")
+            echo "$current" | grep -q "There aren't" && current=""
+			log "$adapter: adding '$domains' to '${current//$'\n'/ }'"
+            /usr/sbin/networksetup -setsearchdomains "$adapter" $current $domains
+        fi
+    done
+}
+
+remove_dns_from_adapters() {
+    local adapters="$1"
+    local added_dns added_domains
+    added_dns=$(cat "$STATE_DIR/added.dns" 2>/dev/null)
+    added_domains=$(cat "$STATE_DIR/added.domains" 2>/dev/null)
+
+    for adapter in $adapters; do
+        if [[ -n "$added_dns" ]]; then
+            local current
+            current=$(/usr/sbin/networksetup -getdnsservers "$adapter")
+            echo "$current" | grep -q "There aren't" && current=""
+            local new_dns
+            new_dns=$(echo "$current" | tr ' ' '\n' | grep -vxF -f <(echo "$added_dns" | tr ' ' '\n') | tr '\n' ' ')
+			log "$adapter: removing '$added_dns' from '${current//$'\n'/ }'"
+            if [[ -z "${new_dns// }" ]]; then
+                /usr/sbin/networksetup -setdnsservers "$adapter" empty
+            else
+                /usr/sbin/networksetup -setdnsservers "$adapter" $new_dns
+            fi
+        fi
+
+        if [[ -n "$added_domains" ]]; then
+            local current
+            current=$(/usr/sbin/networksetup -getsearchdomains "$adapter")
+            echo "$current" | grep -q "There aren't" && current=""
+            local new_domains
+            new_domains=$(echo "$current" | tr ' ' '\n' | grep -vxF -f <(echo "$added_domains" | tr ' ' '\n') | tr '\n' ' ')
+			log "$adapter: removing '$added_domains' from '${current//$'\n'/ }"
+            if [[ -z "${new_domains// }" ]]; then
+                /usr/sbin/networksetup -setsearchdomains "$adapter" empty
+            else
+                /usr/sbin/networksetup -setsearchdomains "$adapter" $new_domains
+            fi
+        fi
+    done
+
+    rm -rf "$STATE_DIR"
+}
+
+# --- main ---
+
+mkdir -p "$STATE_DIR"
 
 case "$script_type" in
-  up)
-        for optionvarname in ${!foreign_option_*} ; do
-                option="${!optionvarname}"
-                echo "$option"
-                split_into_parts $option
-                if [ "$part1" = "dhcp-option" ] ; then
-                        if [ "$part2" = "DNS" ] ; then
-                                NMSRVRS=(${NMSRVRS[@]} $part3)
-                        elif [ "$part2" = "DOMAIN" ] || [ "$part2" = "DOMAIN-SEARCH" ]; then
-                                SRCHS=(${SRCHS[@]} $part3)
-                        fi
-                fi
-        done
-        update_all_dns
+    up)
+        get_vpn_options
+		adapters=$(get_adapters_for_gateway "$route_net_gateway")
+        apply_dns_to_adapters "$adapters"
         ;;
-  down)
-        clear_all_dns
+    down)
+		adapters=$(get_adapters_for_gateway "$route_net_gateway")
+        remove_dns_from_adapters "$adapters"
         ;;
 esac
-
-echo "*** finished update-resolv-config script ***"
